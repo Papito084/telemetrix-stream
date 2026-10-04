@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+<!--
+    Telemetrix — ClickHouse Server Custom Configuration
+    Mounted at: /etc/clickhouse-server/config.d/custom.xml
+    These settings override or extend the default config.xml values.
+-->
+<clickhouse>
+    <!-- Maximum number of open TCP connections to the server. -->
+    <max_connections>1000</max_connections>
+
+    <!-- Maximum number of simultaneously running queries (0 = unlimited). -->
+    <max_concurrent_queries>200</max_concurrent_queries>
+
+    <!-- Number of threads for background merge & mutation operations. -->
+    <background_pool_size>16</background_pool_size>
+
+    <!-- Number of threads for background scheduled tasks (TTL, mutations). -->
+    <background_schedule_pool_size>16</background_schedule_pool_size>
+
+    <!-- Mark cache size in bytes: 5 GiB.
+         Stores index marks used to locate data in parts. -->
+    <mark_cache_size>5368709120</mark_cache_size>
+
+    <!-- Uncompressed block cache size in bytes: 8 GiB.
+         Reduces decompression CPU for frequently-accessed blocks. -->
+    <uncompressed_cache_size>8589934592</uncompressed_cache_size>
+
+    <!-- Compiled expressions cache size in bytes: 128 MiB. -->
+    <compiled_expression_cache_size>134217728</compiled_expression_cache_size>
+
+    <!-- Accept connections on all interfaces. -->
+    <listen_host>0.0.0.0</listen_host>
+
+    <!-- HTTP interface port. -->
+    <http_port>8123</http_port>
+
+    <!-- Native TCP interface port. -->
+    <tcp_port>9000</tcp_port>
+
+    <!-- Keep-alive timeout for HTTP connections (seconds). -->
+    <keep_alive_timeout>10</keep_alive_timeout>
+</clickhouse>

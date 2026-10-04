@@ -1,0 +1,262 @@
+# ---------------------------------------------------------------------------
+# Telemetrix — Vehicle Telemetry Stream Processing Platform
+# ---------------------------------------------------------------------------
+
+networks:
+  telemetrix-net:
+    driver: bridge
+
+volumes:
+  redpanda-data:
+    driver: local
+  clickhouse-data:
+    driver: local
+
+services:
+
+  # -------------------------------------------------------------------------
+  # Redpanda — Kafka-compatible message broker (single-node, no ZooKeeper)
+  # -------------------------------------------------------------------------
+  redpanda:
+    image: redpandadata/redpanda:v23.3.11
+    container_name: telemetrix-redpanda
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://redpanda:29092,OUTSIDE://localhost:9092
+      - --pandaproxy-addr=0.0.0.0:8082
+      - --advertise-pandaproxy-addr=localhost:8082
+      - --schema-registry-addr=0.0.0.0:8081
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=redpanda:33145
+    ports:
+      - "9092:9092"       # Kafka API (external)
+      - "9644:9644"       # Admin API
+      - "18081:8081"      # Schema Registry (mapped to 18081 to avoid local port 8081 conflicts)
+      - "8082:8082"       # HTTP Proxy (PandaProxy)
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    networks:
+      - telemetrix-net
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "--brokers=localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # Redpanda Console — Web UI for topic/consumer management
+  # -------------------------------------------------------------------------
+  redpanda-console:
+    image: redpandadata/console:v2.4.3
+    container_name: telemetrix-redpanda-console
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: redpanda:29092
+      REDPANDA_ADMINAPI_ENABLED: "true"
+      REDPANDA_ADMINAPI_URLS: "http://redpanda:9644"
+    ports:
+      - "8080:8080"
+    networks:
+      - telemetrix-net
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # Redpanda Init — One-shot topic creation container
+  # -------------------------------------------------------------------------
+  redpanda-init:
+    image: redpandadata/redpanda:v23.3.11
+    container_name: telemetrix-redpanda-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - telemetrix-net
+    restart: on-failure
+    entrypoint: /bin/bash
+    command: >
+      -c "
+      echo 'Creating Redpanda topics...' &&
+      rpk topic create telemetry.raw \
+        --brokers=redpanda:29092 \
+        --partitions=8 \
+        --replicas=1 \
+        --topic-config=retention.ms=86400000 \
+        --topic-config=compression.type=lz4 || true &&
+      rpk topic create telemetry.anomalies \
+        --brokers=redpanda:29092 \
+        --partitions=4 \
+        --replicas=1 \
+        --topic-config=retention.ms=604800000 \
+        --topic-config=compression.type=lz4 || true &&
+      echo 'Topics created successfully.' &&
+      rpk topic list --brokers=redpanda:29092
+      "
+
+  # -------------------------------------------------------------------------
+  # ClickHouse — Analytical database for telemetry storage & queries
+  # -------------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    container_name: telemetrix-clickhouse
+    environment:
+      CLICKHOUSE_DB: telemetrix
+      CLICKHOUSE_USER: telemetrix_user
+      CLICKHOUSE_PASSWORD: telemetrix_pass
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "8123:8123"   # HTTP interface
+      - "9000:9000"   # Native TCP interface
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./infra/clickhouse/config:/etc/clickhouse-server/config.d:ro
+      - ./infra/clickhouse/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - telemetrix-net
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "clickhouse-client --user telemetrix_user --password telemetrix_pass --query 'SELECT 1' || clickhouse-client --query 'SELECT 1' || exit 1"
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # Producer — Synthetic vehicle telemetry event generator
+  # -------------------------------------------------------------------------
+  producer:
+    build:
+      context: ./producer
+      dockerfile: Dockerfile
+    container_name: telemetrix-producer
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      REDPANDA_BROKERS: redpanda:29092
+      TOPIC_RAW: telemetry.raw
+      EVENTS_PER_SECOND: "${EVENTS_PER_SECOND:-2000}"
+      VEHICLE_COUNT: "${VEHICLE_COUNT:-500}"
+      STRESS_SPIKE_INTERVAL: "${STRESS_SPIKE_INTERVAL:-60}"
+      ANOMALY_RATE: "${ANOMALY_RATE:-0.05}"
+    networks:
+      - telemetrix-net
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # -------------------------------------------------------------------------
+  # Processor — Kafka consumer + micro-batch writer to ClickHouse
+  # -------------------------------------------------------------------------
+  processor:
+    build:
+      context: ./processor
+      dockerfile: Dockerfile
+    container_name: telemetrix-processor
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    environment:
+      REDPANDA_BROKERS: redpanda:29092
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "9000"
+      CLICKHOUSE_DB: telemetrix
+      CLICKHOUSE_USER: telemetrix_user
+      CLICKHOUSE_PASSWORD: telemetrix_pass
+      TOPIC_RAW: telemetry.raw
+      TOPIC_ANOMALIES: telemetry.anomalies
+      CONSUMER_GROUP: telemetrix-processor
+      MICROBATCH_SIZE: "${MICROBATCH_SIZE:-1000}"
+      MICROBATCH_INTERVAL_MS: "${MICROBATCH_INTERVAL_MS:-500}"
+      SLIDING_WINDOW_SECONDS: "${SLIDING_WINDOW_SECONDS:-30}"
+      ZSCORE_THRESHOLD: "${ZSCORE_THRESHOLD:-3.0}"
+    networks:
+      - telemetrix-net
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+  # -------------------------------------------------------------------------
+  # Gateway — FastAPI REST + WebSocket API server
+  # -------------------------------------------------------------------------
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: telemetrix-gateway
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    environment:
+      REDPANDA_BROKERS: redpanda:29092
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_DB: telemetrix
+      CLICKHOUSE_USER: telemetrix_user
+      CLICKHOUSE_PASSWORD: telemetrix_pass
+      TOPIC_RAW: telemetry.raw
+      TOPIC_ANOMALIES: telemetry.anomalies
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+      CORS_ORIGINS: "http://localhost:3000,http://localhost:3001,http://localhost:80,http://localhost:8080"
+    ports:
+      - "${GATEWAY_PORT:-8001}:8000"
+    networks:
+      - telemetrix-net
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # -------------------------------------------------------------------------
+  # Frontend — Nginx-served Vite/React dashboard
+  # -------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: "http://localhost:${GATEWAY_PORT:-8001}"
+        VITE_WS_URL: "ws://localhost:${GATEWAY_PORT:-8001}"
+    container_name: telemetrix-frontend
+    depends_on:
+      - gateway
+    ports:
+      - "${FRONTEND_PORT:-3001}:80"
+    networks:
+      - telemetrix-net
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
